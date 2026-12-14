@@ -2,8 +2,12 @@
 import re
 from datetime import timedelta
 from .models import CheckResult
+from .opening_hours import open_state
+from .poi_categories import categories_match
 from .providers import distance, location_name_matches
-from .traffic import future_departure, past_departure, UNOBSERVED_FLOOR_KMH, STOPPED_FLOOR_KMH
+from .traffic import future_departure, past_departure, STOPPED_FLOOR_KMH
+from . import temporal
+from .temporal import evidence_fresh
 def check(name,state,reason,actual=None,required=None,refs=None,hard=True):
     return CheckResult(constraint=name,status=state,reason=reason,actual=actual,required=required,evidence_ids=refs or [],hard=hard)
 
@@ -38,34 +42,17 @@ def bounded_upper(route):
     return total
 
 def hours_state(hours,lo,hi,departure,dwell_s):
-    """Interpret a simple OSM opening_hours tag against an arrival interval (seconds after departure)."""
-    if hours=="24/7":
-        return "pass","OSM 营业标签为全天开放；标签不代表现场核验。"
-    if not re.fullmatch(r"\d{2}:\d{2}-\d{2}:\d{2}",hours or ""):
-        return "unknown","缺少可可靠解释的营业时间，未猜测复杂表达式。"
+    """Interpret an OSM opening_hours tag against an arrival interval (seconds after departure)."""
+    if (hours or "").strip()=="24/7":
+        return open_state(hours,departure,departure)
     if lo is None:
         return "unknown","到店时段缺少时间证据。"
-    a,b = hours.split("-")
-    try:
-        ah,am = map(int,a.split(":")); bh,bm = map(int,b.split(":"))
-        earliest = departure+timedelta(seconds=lo)
-        latest = departure+timedelta(seconds=hi+dwell_s)
-        opening = earliest.replace(hour=ah,minute=am,second=0,microsecond=0)
-        closing = earliest.replace(hour=bh,minute=bm,second=0,microsecond=0)
-    except ValueError:
-        return "unknown","营业时间标签格式无效。"
-    if closing<=opening:
-        return "unknown","跨夜营业标签尚不能可靠核实。"
-    if opening<=earliest and latest<=closing:
-        return "pass","预计整个经停时段处于 OSM 标注的营业区间。"
-    if earliest>=closing or latest<=opening:
-        return "fail","预计经停时段处于营业区间之外。"
-    return "unknown","预计时段跨越营业边界。"
+    return open_state(hours,departure+timedelta(seconds=lo),departure+timedelta(seconds=hi+dwell_s))
 
 def stop_matches(place,spec):
     if place is None:
         return False
-    ok = not spec.poi_category or place.category==spec.poi_category
+    ok = not spec.poi_category or categories_match(place.category,spec.poi_category)
     if spec.poi_name:
         ok &= location_name_matches(spec.poi_name,place.name,*place.names)
     return ok
@@ -80,7 +67,11 @@ def verify_route(route,request,evidence=None):
         route.fare_components=[]
     # Recheck freshness at publication; never retain an expired complete ETA.
     stale = any(leg.mode=="driving" and leg.traffic_retrieved_at and
-        (now_utc()-leg.traffic_retrieved_at).total_seconds()>600 for leg in route.legs)
+        not -temporal.AS_OF_TOLERANCE_S<=(now_utc()-leg.traffic_retrieved_at).total_seconds()<=600 for leg in route.legs)
+    if evidence is not None:
+        stale = stale or any(not evidence_fresh(evidence.get(e),now_utc())
+            for leg in route.legs if leg.mode=="driving" for e in leg.evidence_ids
+            if evidence.get(e) and evidence[e].source.startswith("LTA"))
     if stale:
         for leg in route.legs:
             if leg.mode=="driving":
@@ -163,7 +154,7 @@ def verify_route(route,request,evidence=None):
         checks.append(check("required_stops","pass" if ok else "fail","按用户顺序逐个核对经停地点的真实类别／名称。",
             [s.name for s in route.stops],[spec.poi_name or spec.poi_category for spec in request.stops],refs))
     elif request.poi_required:
-        ok = route.poi is not None and (not request.poi_category or route.poi.category==request.poi_category)
+        ok = route.poi is not None and (not request.poi_category or categories_match(route.poi.category,request.poi_category))
         if request.poi_name and route.poi:
             ok &= location_name_matches(request.poi_name,route.poi.name,*route.poi.names)
         checks.append(check("required_poi","pass" if ok else "fail","按真实 POI 身份与经停段检查。",route.poi.name if route.poi else None,request.poi_name or request.poi_category,refs))
@@ -186,8 +177,9 @@ def verify_route(route,request,evidence=None):
         if route.stop_s+(route.parking_s or 0)>limit:
             state,reason = "fail","仅用户确认的停留和停车预留就已超出限制。"
         elif lower is None and route.mode!="transit" and (bound:=bounded_upper(route)) is not None and bound<=limit:
-            state,reason = "pass",(f"部分路段有 LTA 观测：已观测路段按速度区间下限（0–9 km/h 区间按 {STOPPED_FLOOR_KMH} km/h）、未观测路段按 {UNOBSERVED_FLOOR_KMH} km/h 与服务估计中较慢者计算，"
-                f"总时间上界约 {bound/60:.1f} 分钟仍在限制内；这是保守上界，不是实时 ETA，也不保证实际准时。")
+            state,reason = "pass",(f"部分路段有 LTA 观测（覆盖约 {(route.traffic_coverage or 0):.0%}）：已观测路段按速度区间下限（0–9 km/h 区间按 {STOPPED_FLOOR_KMH} km/h）计算；"
+                "未观测路段假设不快于同段已观测路段的保守速度，也不快于服务估计，"
+                f"总时间上界约 {bound/60:.1f} 分钟仍在限制内。这是基于当前观测的保守上界（未观测路段的速度为标注假设），不是实时 ETA，也不保证实际准时。")
         elif lower is None:
             state = "unknown"
             reason = ("当前路况不能核实预约出发时段的到达时间；目前只有基础行程估计。"
@@ -245,8 +237,7 @@ def verify_route(route,request,evidence=None):
         fresh = True
         if evidence is not None:
             from .providers import now_utc
-            fresh = bool(p.evidence_ids) and all(evidence.get(e) and evidence[e].valid_until and
-                evidence[e].valid_until>=now_utc() for e in p.evidence_ids)
+            fresh = bool(p.evidence_ids) and all(evidence_fresh(evidence.get(e),now_utc()) for e in p.evidence_ids)
         state = "unknown" if p.available_lots is None or not fresh else "pass" if p.available_lots>0 else "fail"
         checks.append(check("parking",state,"仅核对查询时的车位，不保证到达时可用。",p.available_lots,">0 now",p.evidence_ids))
         checks.append(check("parking_access","pass" if p.entrance_confirmed else "unknown",

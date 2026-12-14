@@ -8,6 +8,7 @@ class Evidence(Record):
     id: str
     source: str
     retrieved_at: datetime
+    acquisition_time_known: bool = False
     observed_at: datetime | None = None
     valid_until: datetime | None = None
     tool_call_id: str

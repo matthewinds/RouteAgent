@@ -17,6 +17,7 @@ import httpx
 from .models import Evidence
 from .tools import ToolFailure
 from .providers import now_utc
+from .temporal import response_acquisition, wall_now, evidence_fresh
 
 GUIDE = "https://datamall.lta.gov.sg/content/dam/datamall/datasets/LTA_DataMall_API_User_Guide.pdf"
 
@@ -107,6 +108,7 @@ def download(provider, url):
                     size+=len(chunk)
                     if size>25_000_000:raise ToolFailure("LTA 文件超过交互下载上限，可缩小范围或离线分析；没有将文件当作已读取。","download_limit")
                     provider.budget.check();chunks.append(chunk)
+                provider.last_download_acquisition=response_acquisition(response,now_utc)
         return b"".join(chunks)
     except httpx.HTTPError:raise ToolFailure("LTA 文件下载网络不可用。","network_error") from None
 
@@ -215,10 +217,14 @@ def query(provider, dataset, parameters=None, max_pages=1, skip=0, limit=50, rea
                     cached=provider.cache.get("LTA decoded file",key,s["ttl"])
                     if cached:
                         artifact=cached["parsed"];file_stamp=cached["retrieved_at"];digest=cached["sha256"]
+                        acquisition_known=cached.get("acquisition_time_known",True)
                     else:
+                        provider.last_download_acquisition=None
                         data=download(provider,links[0]);artifact=clean(parse_file(data,urlsplit(links[0]).path,100,file_table,filters))
-                        file_stamp=now_utc().isoformat();digest=hashlib.sha256(data).hexdigest()
-                        provider.cache.put("LTA decoded file",key,{"parsed":artifact,"retrieved_at":file_stamp,"sha256":digest})
+                        acquired,acquisition_known=provider.last_download_acquisition or (wall_now(),True)
+                        file_stamp=acquired.isoformat();digest=hashlib.sha256(data).hexdigest()
+                        provider.cache.put("LTA decoded file",key,{"parsed":artifact,"retrieved_at":file_stamp,"sha256":digest,
+                                                                  "acquisition_time_known":acquisition_known})
                     from datetime import datetime
                     stamp=datetime.fromisoformat(file_stamp);eid="ev-lta-file-"+digest[:16]+"-"+str(int(stamp.timestamp()))
                     observed=None;valid_until=stamp+timedelta(seconds=s["ttl"])
@@ -229,8 +235,13 @@ def query(provider, dataset, parameters=None, max_pages=1, skip=0, limit=50, rea
                         artifact["observation_fresh"]=valid_until>=now_utc()
                         if not artifact["observation_fresh"]:artifact["warning"]="GTFS 文件观测时间较早；读取成功不证明当前运行状态。"
                     provider.evidence[eid]=Evidence(id=eid,source="LTA file "+s["endpoint"],retrieved_at=stamp,valid_until=stamp+timedelta(seconds=s["ttl"]),
+                        acquisition_time_known=acquisition_known,
                         observed_at=observed,tool_call_id=provider.call_id,response_sha256=digest,summary=s["label"]+"真实文件解析")
                     provider.evidence[eid].valid_until=valid_until
+                    if artifact.get("format")=="gtfs_realtime":
+                        artifact["observation_fresh"]=evidence_fresh(provider.evidence[eid],now_utc())
+                        if not artifact["observation_fresh"]:
+                            artifact["warning"]="GTFS 觀測已過期、晚於基準時刻或取得時間未知，不能核實當時的運行狀態。"
                     refs.append(eid);artifact={**artifact,"read":True}
                     records=artifact.get("records",[])
                 complete=True;break
@@ -264,6 +275,7 @@ def query(provider, dataset, parameters=None, max_pages=1, skip=0, limit=50, rea
 def camera_image(provider, camera_id):
     url=getattr(provider,"lta_media",{}).get(camera_id)
     if not url:raise ToolFailure("摄像头 ID 尚未由交通图像接口取得，请先查询真实记录。","unknown_id")
+    provider.last_download_acquisition=None
     data=download(provider,url)
     from PIL import Image,UnidentifiedImageError
     try:
@@ -272,9 +284,10 @@ def camera_image(provider, camera_id):
             if picture.format not in ("JPEG","PNG"):raise ValueError()
             suffix=".jpg" if picture.format=="JPEG" else ".png"
     except (UnidentifiedImageError,ValueError,OSError):raise ToolFailure("LTA 摄像头未返回有效图像。","invalid_response") from None
-    digest=hashlib.sha256(data).hexdigest();stamp=now_utc();eid="ev-lta-image-"+digest[:16]
+    digest=hashlib.sha256(data).hexdigest();stamp,acquisition_known=provider.last_download_acquisition or (wall_now(),True);eid="ev-lta-image-"+digest[:16]
     directory=provider.settings.root/"outputs"/"lta-media";directory.mkdir(parents=True,exist_ok=True)
     target=directory/(digest+suffix);target.write_bytes(data)
     provider.evidence[eid]=Evidence(id=eid,source="LTA traffic camera",retrieved_at=stamp,valid_until=stamp+timedelta(seconds=60),
+        acquisition_time_known=acquisition_known,
         tool_call_id=provider.call_id,response_sha256=digest,summary="LTA 真实摄像头图像")
     return {"camera_id":camera_id,"path":str(target),"retrieved_at":stamp.isoformat(),"evidence_ids":[eid],"note":"现场摄像头参考，不由图片猜测排队时长或保证通关时间。"}

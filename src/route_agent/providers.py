@@ -13,6 +13,7 @@ from .cache import JsonCache, EvidenceStore
 from .models import Evidence, Place, RouteLeg
 from .tools import ToolFailure
 from .poi_categories import category_tag, POI_KEYS
+from .temporal import response_acquisition
 
 # OneMap nearby-stop queries use these radii; smaller requests are filtered locally.
 HUB_RADIUS_TIERS = (500, 1000, 2000, 5000)
@@ -171,11 +172,15 @@ class Providers:
 
     def request(self, method, url, source, *, params=None, body=None, data=None, headers=None, ttl=0, paced=False, response_format="json"):
         args = {"method":method,"url":url,"params":params,"body":body,"data":data}
+        if source == "OneMap search":
+            # Older unauthenticated responses may contain results AND an error.
+            args["response_policy"] = "authenticated-search-v1"
         if response_format!="json":
             args["response_format"] = response_format
         cached = self.cache.get(source, args, ttl) if ttl else None
         if cached:
             payload, stamp = cached["payload"], datetime.fromisoformat(cached["retrieved_at"])
+            acquisition_known = cached.get("acquisition_time_known", True)
             self.cache_hits += 1
         else:
             payload = None
@@ -214,6 +219,8 @@ class Providers:
                     if response_format=="text" and len(reply.content)>2_000_000:
                         raise ToolFailure("地点来源网页超过读取上限。","invalid_response")
                     payload = {"text":reply.text} if response_format=="text" else reply.json()
+                    if source == "OneMap search":
+                        self.validate_onemap_search(payload)
                     break
                 except (httpx.TimeoutException, httpx.NetworkError):
                     self.budget.check_search()
@@ -221,9 +228,12 @@ class Providers:
                         raise ToolFailure(source+" 连接超时或网络不可用。", "network_error") from None
                 except (ValueError, httpx.HTTPError):
                     raise ToolFailure(source+" 返回了无法使用的数据。", "invalid_response") from None
-            stamp = now_utc()
+            stamp, acquisition_known = response_acquisition(reply, now_utc)
             if ttl:
-                self.cache.put(source, args, {"payload":payload,"retrieved_at":stamp.isoformat()})
+                self.cache.put(source, args, {"payload":payload,"retrieved_at":stamp.isoformat(),
+                                             "acquisition_time_known":acquisition_known})
+        if source == "OneMap search":
+            self.validate_onemap_search(payload)
         self.budget.check()
         ident = "ev-"+stable([source,stamp.isoformat(),payload])[:16]
         digest = stable(payload)
@@ -232,6 +242,7 @@ class Providers:
         except OSError:
             pass  # Auditing storage must not break planning; the hash is still recorded.
         record = Evidence(id=ident,source=source,retrieved_at=stamp,
+            acquisition_time_known=acquisition_known,
             valid_until=stamp+timedelta(seconds=ttl) if ttl else None,
             tool_call_id=self.call_id,response_sha256=digest,summary=source+" 服务响应")
         self.evidence.setdefault(ident, record)
@@ -311,13 +322,27 @@ class Providers:
             for other in places))]
         return places
 
+    @staticmethod
+    def validate_onemap_search(payload):
+        if not isinstance(payload,dict):
+            raise ToolFailure("OneMap 搜尋回應結構無效。", "invalid_response")
+        if "error" in payload:
+            error = str(payload["error"]).casefold()
+            code = "authentication_error" if any(term in error for term in
+                ("token", "authentication", "unauthorized", "forbidden")) else "provider_error"
+            raise ToolFailure("OneMap 搜尋回報服務錯誤；不使用其中的地點結果。", code)
+        if not isinstance(payload.get("results"),list):
+            raise ToolFailure("OneMap 搜尋缺少有效結果列表。", "invalid_response")
+
     def onemap_search(self, query, limit=5):
-        """OneMap's official Singapore search: buildings, stations and entrances (no key needed)."""
-        try:
-            payload, ev = self.request("GET",self.settings.onemap_search_url,"OneMap search",
-                params={"searchVal":query,"returnGeom":"Y","getAddrDetails":"Y","pageNum":1},ttl=86400)
-        except ToolFailure:
-            return []  # A secondary source; its gap leaves the primary result unchanged.
+        """Authenticated official search; secondary source failures remain visible."""
+        token = self.settings.credential("ONEMAP_TOKEN")
+        if not token:
+            return []  # Optional source is not configured; no request was made.
+        payload, ev = self.request("GET",self.settings.onemap_search_url,"OneMap search",
+            params={"searchVal":query,"returnGeom":"Y","getAddrDetails":"Y","pageNum":1},
+            headers={"Authorization":token.removeprefix("Bearer ")},ttl=86400)
+        self.validate_onemap_search(payload)
         places=[]
         for row in payload.get("results",[]) if isinstance(payload,dict) else []:
             try:
@@ -336,17 +361,17 @@ class Providers:
                 break
         return places
 
-    def pois(self, center, category, radius=1000, limit=10, name=None):
-        return self._pois([[center.lon,center.lat]],category,radius,limit,name)
+    def pois(self, center, category, radius=1000, limit=10, name=None, open_window=None):
+        return self._pois([[center.lon,center.lat]],category,radius,limit,name,**({'open_window':open_window} if open_window else {}))
 
-    def pois_along_route(self, reference, category, radius=1000, limit=10, name=None):
+    def pois_along_route(self, reference, category, radius=1000, limit=10, name=None, open_window=None):
         centers=self._route_samples(reference)
-        places=self._pois(centers,category,radius,limit,name,reference.origin,reference.destination)
+        places=self._pois(centers,category,radius,limit,name,reference.origin,reference.destination,**({'open_window':open_window} if open_window else {}))
         for place in places:
             place.evidence_ids=list(dict.fromkeys([*place.evidence_ids,*reference.evidence_ids]))
         return places
 
-    def pois_along_routes(self, references, category, radius=1000, limit=10, name=None):
+    def pois_along_routes(self, references, category, radius=1000, limit=10, name=None, open_window=None):
         """One Overpass query for the samples of several real reference routes."""
         centers=[]
         for reference in references:
@@ -355,7 +380,7 @@ class Providers:
                 if not any(distance(center,kept)<radius/2 for kept in centers):
                     centers.append(center)
         first=references[0]
-        places=self._pois(centers,category,radius,limit,name,first.origin,first.destination)
+        places=self._pois(centers,category,radius,limit,name,first.origin,first.destination,**({'open_window':open_window} if open_window else {}))
         refs=[e for reference in references for e in reference.evidence_ids]
         for place in places:
             place.evidence_ids=list(dict.fromkeys([*place.evidence_ids,*refs]))
@@ -382,7 +407,7 @@ class Providers:
         return list(dict.fromkeys(tuple(coords[min(bisect_left(cumulative,cumulative[-1]*n/4),len(coords)-1)][:2])
             for n in range(5)))
 
-    def _pois(self, centers, category, radius, limit, name, origin=None, destination=None):
+    def _pois(self, centers, category, radius, limit, name, origin=None, destination=None, open_window=None):
         search_names=name if isinstance(name,list) else [name] if name else []
         tag = category_tag(category) if category else None
         if not category and not name:
@@ -422,6 +447,15 @@ class Providers:
                 distance([p.lon,p.lat],[destination.lon,destination.lat]))
         else:
             places.sort(key=lambda p: min(distance(center,[p.lon,p.lat]) for center in centers))
+        if open_window:
+            # When the stop must be open, a shortlist filled with untagged or
+            # closed shops cannot be verified however small its detour. Rank by
+            # what the real tag says over the trip window (stable: detour order
+            # kept within each tier); nothing is dropped and verification still
+            # runs on the planned arrival interval.
+            from .opening_hours import open_state
+            tier={"pass":0,"unknown":1,"fail":2}
+            places.sort(key=lambda p: tier[open_state(p.opening_hours or "",*open_window)[0]])
         return list({p.id:p for p in places}.values())[:limit]
 
     def overpass(self,query,source):
@@ -602,6 +636,8 @@ class Providers:
             self.request_deadline = previous
         retrieved = min(self.evidence[e].retrieved_at for e in a)
         return {"speed_bands":bands,"incidents":incidents,"retrieved_at":retrieved.isoformat(),"evidence_ids":a+b,
+                "acquisition_time_known":all(self.evidence[e].acquisition_time_known for e in a),
+                "acquisition_latest_at":max(self.evidence[e].retrieved_at for e in a).isoformat(),
                 "collection":{key:dict(value) for key,value in self.lta_status.items() if key in ("v4/TrafficSpeedBands","TrafficIncidents")}}
 
     def traffic_targeted(self, geometries, continue_collection=False):
@@ -677,6 +713,8 @@ class Providers:
             "index_drift_pages":len(drift),"index_age_h":round(index.age_s()/3600,1),"failures":failures}
         retrieved = min(self.evidence[e].retrieved_at for e in refs)
         return {"speed_bands":list(bands.values()),"incidents":incidents,"retrieved_at":retrieved.isoformat(),
+            "acquisition_time_known":all(self.evidence[e].acquisition_time_known for e in refs),
+            "acquisition_latest_at":max(self.evidence[e].retrieved_at for e in refs).isoformat(),
             "evidence_ids":list(dict.fromkeys(refs+b)),
             "collection":{key:dict(value) for key,value in self.lta_status.items() if key in (ENDPOINT,"TrafficIncidents")}}
 

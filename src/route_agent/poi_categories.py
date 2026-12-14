@@ -18,3 +18,14 @@ def category_label(category):
         "fuel":"加油站","pharmacy":"药店","supermarket":"超市","charging_station":"充电站"}
     value=(category or "").split(":")[-1]
     return labels.get(value,"所需经停地点")
+
+def categories_match(actual, required):
+    """Compare exact OSM keys/values, including the documented bare aliases.
+
+    A bare bakery is shop:bakery; it must never match amenity:bakery or a
+    different business type merely because the suffix/name is similar.
+    """
+    try:
+        return category_tag(actual) == category_tag(required)
+    except ToolFailure:
+        return False

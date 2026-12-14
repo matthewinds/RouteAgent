@@ -4,17 +4,22 @@ from datetime import datetime, timedelta
 from .models import CheckResult
 from .providers import distance, now_utc
 from .traffic import future_departure, past_departure
+from .temporal import evidence_fresh
 
 LINE_CODES={"EW":"EWL","NS":"NSL","NE":"NEL","CC":"CCL","CE":"CEL","CG":"CGL","DT":"DTL","TE":"TEL","BP":"BPL","SE":"SLRT","SW":"SLRT","PE":"PLRT","PW":"PLRT"}
 
 def line_code(leg):
     return LINE_CODES.get(leg.service_name,leg.service_name if leg.service_name in set(LINE_CODES.values()) else None)
 
-def live_query(queries, dataset, evidence, parameters=None):
+def live_query(queries, dataset, evidence, parameters=None, *, optional_parameters=None):
     for query in reversed(queries):
         if query.get("dataset")!=dataset or any(str(query.get("parameters",{}).get(k))!=str(v) for k,v in (parameters or {}).items()):continue
+        # A later request for another service at the same stop cannot shadow
+        # this service's valid observation. A stop-wide query remains eligible.
+        if any(query.get("parameters",{}).get(k) is not None and
+               str(query["parameters"][k])!=str(v) for k,v in (optional_parameters or {}).items()):continue
         refs=query.get("evidence_ids",[])
-        if refs and all(evidence.get(e) and evidence[e].valid_until and evidence[e].valid_until>=now_utc() for e in refs):return query
+        if refs and all(evidence_fresh(evidence.get(e),now_utc()) for e in refs):return query
     return None
 
 def stop_code(leg, queries):
@@ -74,9 +79,8 @@ def operational_checks(route, request, queries, evidence):
             required.append({"dataset":"bus_stops","filters":{"Description":leg.origin.name}})
             add(constraint,"unknown","公交上车站缺少可唯一核对的官方站号；先查询站点资料，不能用附近站号代替。")
             continue
-        query=live_query(queries,"bus_arrival",evidence,{"BusStopCode":code})
-        # A query may explicitly filter a different service. Do not reuse it.
-        if query and query.get("parameters",{}).get("ServiceNo") not in (None,leg.service_name):query=None
+        query=live_query(queries,"bus_arrival",evidence,{"BusStopCode":code},
+                         optional_parameters={"ServiceNo":leg.service_name})
         if query is None:
             required.append({"dataset":"bus_arrival","parameters":{"BusStopCode":code,"ServiceNo":leg.service_name}})
             add(constraint,"unknown","该站点/线路未取得有效公交到站观测；OneMap 时刻仍是服务估计。")

@@ -6,6 +6,18 @@
 !/pyproject.toml
 !/requirements.lock.txt
 !/.streamlit/
+!/啟動 RouteAgent.command
+!/docs/
+!/ops/
+!/scripts/
+
+/docs/*
+!/docs/LOCAL_POI_OPERATION.md
+/ops/*
+!/ops/overpass/
+/scripts/*
+!/scripts/start_local.py
+!/scripts/prepare_local_poi.py
 !/app/
 !/src/
 
@@ -23,3 +35,4 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .DS_Store
+.cache/

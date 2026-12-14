@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta
 from .models import WeatherContext
 from .providers import distance, now_utc
+from .temporal import evidence_fresh
 
 def route_points(route):
     points = []
@@ -13,12 +14,13 @@ def route_points(route):
 def weather_context(route, request, payload, evidence):
     if not payload:
         return WeatherContext()
+    refs = payload.get("evidence_ids", [])
+    if not refs or any(not evidence_fresh(evidence.get(e),now_utc()) for e in refs):
+        return WeatherContext(evidence_ids=refs,unknown_reason="預報的取得時間未知、晚於基準時刻或已過期。")
     if payload.get("provider")!="open_meteo":
         return nea_context(route,request,payload)
     refs = payload["evidence_ids"]
     unknown = WeatherContext(evidence_ids=refs,unknown_reason="缺少覆盖路线和查询时段的有效预报")
-    if any(not evidence.get(e) or not evidence[e].valid_until or evidence[e].valid_until<now_utc() for e in refs):
-        return unknown
     duration = route.total_s
     timing_basis = "按完整路线服务预计时段匹配，非实际到达保证"
     if duration is None:

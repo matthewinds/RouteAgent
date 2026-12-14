@@ -40,6 +40,8 @@ class Settings:
     completion_reserve_tool_calls: int = 4
     fare_max_seconds: float = 15
     max_replans: int = 2
+    # Tier-A self-improvement: accepted prompt rules (JSON); empty means none.
+    playbook_path: str = env("ROUTEAGENT_PLAYBOOK", "")
     first_pois: int = 10
     expanded_pois: int = 30
     paths_per_leg: int = 3

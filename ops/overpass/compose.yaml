@@ -1,0 +1,43 @@
+name: routeagent-runtime
+services:
+  overpass:
+    image: wiktorn/overpass-api@sha256:24452bbe5a82562b0df04beffeca97b7ce3b41ce2b5d30e6839fe705a67b1e6f
+    container_name: routeagent-overpass-live
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:12347:80"
+    entrypoint: ["/bin/bash", "/runtime/entrypoint.sh"]
+    environment:
+      OVERPASS_MODE: init
+      OVERPASS_META: "no"
+      OVERPASS_USE_AREAS: "false"
+      OVERPASS_STOP_AFTER_INIT: "false"
+      OVERPASS_PLANET_URL: file:///source/singapore.osm.pbf
+      OVERPASS_PLANET_PREPROCESS: "mv /db/planet.osm.bz2 /db/source.osm.pbf && osmium cat -o /db/planet.osm.bz2 /db/source.osm.pbf && rm /db/source.osm.pbf"
+      OVERPASS_DIFF_URL: https://download.openstreetmap.fr/replication/asia/singapore/minute/
+      OVERPASS_UPDATE_SLEEP: "300"
+      OVERPASS_ALLOW_DUPLICATE_QUERIES: "yes"
+      OVERPASS_RATE_LIMIT: "4"
+      OVERPASS_MAX_TIMEOUT: "30s"
+      OVERPASS_MAX_SIZE: "1M"
+    volumes:
+      - poi-data:/db
+      - ../../data/runtime/overpass/source:/source:ro
+      - ./entrypoint.sh:/runtime/entrypoint.sh:ro
+      - ./healthcheck.py:/runtime/healthcheck.py:ro
+      - ./update.py:/runtime/update.py:ro
+      - ./update-loop.sh:/app/bin/update_overpass_loop.sh:ro
+    healthcheck:
+      test: ["CMD", "/app/venv/bin/python", "/runtime/healthcheck.py"]
+      interval: 60s
+      timeout: 10s
+      start_period: 15m
+      retries: 3
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+volumes:
+  poi-data:
+    name: routeagent_overpass_live_db

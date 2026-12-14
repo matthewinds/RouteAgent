@@ -5,8 +5,8 @@ from shapely.geometry import LineString
 from shapely.strtree import STRtree
 from pyproj import Transformer
 from .providers import distance
-# Deliberately slower than congested Singapore urban traffic; used only to
-# bound unobserved road time from above, never as an estimated speed.
+# Fallback when a leg has no observed share to derive a speed from (the bound
+# then also needs BOUND_MIN_COVERAGE, so in practice it is not published).
 UNOBSERVED_FLOOR_KMH = 10
 # LTA band 1 reports 0-9 km/h; its zero minimum makes a strict bound infinite,
 # so the pessimistic bound assumes a 3 km/h crawl there (labelled assumption).
@@ -48,9 +48,17 @@ def prepare_bands(records):
 def apply_traffic(legs, payload, departure, max_age=600, budget=None, prepared=None):
     stamp = datetime.fromisoformat(payload["retrieved_at"])
     current = datetime.now(timezone.utc)
-    # A one-minute tolerance only covers immediate submission/clock skew;
-    # current conditions cannot certify a scheduled future departure.
-    fresh = abs((departure-stamp).total_seconds()) <= max_age and (current-stamp).total_seconds() <= max_age and departure<=current+timedelta(seconds=60)
+    latest = datetime.fromisoformat(payload.get("acquisition_latest_at",payload["retrieved_at"]))
+    # The as-of tolerance (one minute live; see temporal.AS_OF_TOLERANCE_S) only
+    # covers submission/clock skew; current conditions cannot certify a
+    # scheduled future departure, which keeps its own one-minute guard.
+    from . import temporal
+    tolerance = temporal.AS_OF_TOLERANCE_S
+    fresh = (payload.get("acquisition_time_known",True) and
+             abs((departure-stamp).total_seconds()) <= max_age and
+             -tolerance <= (current-stamp).total_seconds() <= max_age and
+             latest <= current+timedelta(seconds=tolerance) and
+             departure<=current+timedelta(seconds=60))
     shapes, bands, tree = (prepared if prepared is not None else prepare_bands(payload.get("speed_bands",[]))) if fresh else ([],[],None)
     for leg in legs:
         if leg.mode != "driving":
@@ -102,8 +110,12 @@ def apply_traffic(legs, payload, departure, max_age=600, budget=None, prepared=N
         leg.traffic_lower_s = lower if covered else None
         leg.traffic_upper_s = upper if covered and upper_known else None
         unobserved = max(0.0,leg.distance_m-known)
-        # Never faster than the service's own estimate for the unobserved share.
-        unobserved_s = max(unobserved/(UNOBSERVED_FLOOR_KMH/3.6),leg.provider_duration_s*unobserved/leg.distance_m if leg.distance_m else 0)
+        # Unobserved roads are assumed no faster than this leg's own observed
+        # pessimistic speed (LTA band minima, crawl floor for band 1) and never
+        # faster than the service's estimate for that share. Both inputs are
+        # current service data; the assumption is labelled where it is used.
+        observed_mps = known/bound if known and bound else UNOBSERVED_FLOOR_KMH/3.6
+        unobserved_s = max(unobserved/observed_mps,leg.provider_duration_s*unobserved/leg.distance_m if leg.distance_m else 0)
         leg.bounded_upper_s = (bound+unobserved_s
             if leg.traffic_coverage is not None and leg.traffic_coverage>=BOUND_MIN_COVERAGE else None)
         leg.congestion_fraction = congested/known if known else None
